@@ -1,11 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { QueryResult, SourceDocument, WorkspaceState } from '../shared/darkroom'
+import type {
+  DashboardState,
+  ModelConfig,
+  ModelStatus,
+  QueryResult,
+  SourceDocument,
+  WorkspaceState
+} from '../shared/darkroom'
 
 const VECTOR_SIZE = 256
 const CHUNK_SIZE = 1600
 const CHUNK_OVERLAP = 100
+const SUPPORTED_EXTENSIONS = new Set(['.txt', '.md', '.pdf', '.docx'])
 
 function hashText(input: string): string {
   return createHash('sha256').update(input).digest('hex')
@@ -55,9 +63,16 @@ function buildAnswer(question: string, hits: QueryResult['citations']): string {
 
 export class DarkroomService {
   private readonly workspaceFile: string
+  private readonly configFile: string
+  private embeddingModelId: string | null = null
+  private llmModelId: string | null = null
+  private loadedEmbeddingPath: string | null = null
+  private loadedLlmPath: string | null = null
+  private lastModelError: string | null = null
 
   constructor(baseDir: string) {
     this.workspaceFile = path.join(baseDir, 'workspaces', 'default', 'index.json')
+    this.configFile = path.join(baseDir, 'config.json')
   }
 
   private async ensureWorkspace(): Promise<void> {
@@ -83,15 +98,159 @@ export class DarkroomService {
     return this.readWorkspace()
   }
 
+  async getModelConfig(): Promise<ModelConfig> {
+    await this.ensureWorkspace()
+    try {
+      const raw = await readFile(this.configFile, 'utf-8')
+      const parsed = JSON.parse(raw) as Partial<ModelConfig>
+      return {
+        embeddingModelPath: parsed.embeddingModelPath ?? '',
+        llmModelPath: parsed.llmModelPath ?? ''
+      }
+    } catch {
+      return { embeddingModelPath: '', llmModelPath: '' }
+    }
+  }
+
+  async setModelConfig(config: ModelConfig): Promise<ModelConfig> {
+    await writeFile(this.configFile, JSON.stringify(config, null, 2), 'utf-8')
+    this.embeddingModelId = null
+    this.llmModelId = null
+    this.loadedEmbeddingPath = null
+    this.loadedLlmPath = null
+    this.lastModelError = null
+    return config
+  }
+
+  private async ensureModelsLoaded(): Promise<void> {
+    const config = await this.getModelConfig()
+    if (!config.embeddingModelPath || !config.llmModelPath) return
+
+    try {
+      const qvac = await import('@qvac/sdk')
+
+      if (!this.embeddingModelId || this.loadedEmbeddingPath !== config.embeddingModelPath) {
+        this.embeddingModelId = await qvac.loadModel({
+          modelSrc: config.embeddingModelPath,
+          modelType: 'embeddings'
+        })
+        this.loadedEmbeddingPath = config.embeddingModelPath
+      }
+
+      if (!this.llmModelId || this.loadedLlmPath !== config.llmModelPath) {
+        this.llmModelId = await qvac.loadModel({
+          modelSrc: config.llmModelPath,
+          modelType: 'llm'
+        })
+        this.loadedLlmPath = config.llmModelPath
+      }
+      this.lastModelError = null
+    } catch (error) {
+      this.lastModelError = error instanceof Error ? error.message : String(error)
+      throw error
+    }
+  }
+
+  async testModelLoad(): Promise<ModelStatus> {
+    try {
+      await this.ensureModelsLoaded()
+    } catch {
+      // Status below will include the error.
+    }
+    return this.getModelStatus()
+  }
+
+  async getModelStatus(): Promise<ModelStatus> {
+    const config = await this.getModelConfig()
+    return {
+      embeddingConfigured: Boolean(config.embeddingModelPath),
+      llmConfigured: Boolean(config.llmModelPath),
+      embeddingLoaded: Boolean(this.embeddingModelId),
+      llmLoaded: Boolean(this.llmModelId),
+      usingQvacEmbeddings: Boolean(this.embeddingModelId),
+      usingQvacLlm: Boolean(this.llmModelId),
+      lastError: this.lastModelError
+    }
+  }
+
+  async getDashboardState(): Promise<DashboardState> {
+    const workspace = await this.getState()
+    const modelStatus = await this.getModelStatus()
+    const readyDocuments = workspace.documents.filter((doc) => doc.status === 'ready').length
+    const processingDocuments = workspace.documents.filter((doc) => doc.status === 'processing').length
+    const erroredDocuments = workspace.documents.filter((doc) => doc.status === 'error').length
+
+    return {
+      workspaceName: workspace.name,
+      documents: workspace.documents.length,
+      chunks: workspace.chunks.length,
+      readyDocuments,
+      processingDocuments,
+      erroredDocuments,
+      updatedAt: workspace.updatedAt,
+      outboundConnections: 0,
+      modelStatus
+    }
+  }
+
+  private async embedWithBestAvailable(text: string): Promise<number[]> {
+    try {
+      await this.ensureModelsLoaded()
+      if (!this.embeddingModelId) return embedText(text)
+      const qvac = await import('@qvac/sdk')
+      const { embedding } = await qvac.embed({ modelId: this.embeddingModelId, text })
+      return embedding
+    } catch {
+      return embedText(text)
+    }
+  }
+
+  private async collectFiles(inputPaths: string[]): Promise<string[]> {
+    const files: string[] = []
+    for (const inputPath of inputPaths) {
+      const info = await stat(inputPath)
+      if (info.isDirectory()) {
+        const children = await readdir(inputPath, { withFileTypes: true })
+        const nested = children.map((entry) => path.join(inputPath, entry.name))
+        files.push(...(await this.collectFiles(nested)))
+      } else if (info.isFile()) {
+        const ext = path.extname(inputPath).toLowerCase()
+        if (SUPPORTED_EXTENSIONS.has(ext)) files.push(inputPath)
+      }
+    }
+    return files
+  }
+
+  private async extractText(filePath: string): Promise<string> {
+    const ext = path.extname(filePath).toLowerCase()
+    if (ext === '.txt' || ext === '.md') return readFile(filePath, 'utf-8')
+
+    if (ext === '.docx') {
+      const mammoth = await import('mammoth')
+      const output = await mammoth.extractRawText({ path: filePath })
+      return output.value
+    }
+
+    if (ext === '.pdf') {
+      const pdfParse = await import('pdf-parse')
+      const buffer = await readFile(filePath)
+      const parser = new pdfParse.PDFParse({ data: buffer })
+      const result = await parser.getText()
+      await parser.destroy()
+      return result.text
+    }
+
+    return ''
+  }
+
   async ingestFiles(filePaths: string[]): Promise<WorkspaceState> {
     const state = await this.readWorkspace()
     const byHash = new Map(state.documents.map((d) => [d.hash, d]))
+    const files = await this.collectFiles(filePaths)
 
-    for (const filePath of filePaths) {
-      const ext = path.extname(filePath).toLowerCase()
-      if (!['.txt', '.md'].includes(ext)) continue
-
-      const text = await readFile(filePath, 'utf-8')
+    for (const filePath of files) {
+      const text = await this.extractText(filePath)
+      if (!text.trim()) continue
       const hash = hashText(text)
       if (byHash.has(hash)) continue
 
@@ -112,8 +271,12 @@ export class DarkroomService {
         page: 1,
         charOffset: chunk.charOffset,
         text: chunk.text,
-        vector: embedText(chunk.text)
+        vector: [] as number[]
       }))
+
+      for (const chunk of chunks) {
+        chunk.vector = await this.embedWithBestAvailable(chunk.text)
+      }
 
       state.chunks.push(...chunks)
       doc.chunks = chunks.length
@@ -126,7 +289,7 @@ export class DarkroomService {
 
   async query(question: string, topK = 8): Promise<QueryResult> {
     const state = await this.readWorkspace()
-    const queryVector = embedText(question)
+    const queryVector = await this.embedWithBestAvailable(question)
     const ranked = state.chunks
       .map((chunk) => ({
         chunkId: chunk.id,
@@ -139,8 +302,34 @@ export class DarkroomService {
       .slice(0, topK)
 
     const confidence = ranked.length ? Math.max(0, ranked[0].score) : 0
+    let answer = buildAnswer(question, ranked)
+
+    try {
+      await this.ensureModelsLoaded()
+      if (this.llmModelId) {
+        const qvac = await import('@qvac/sdk')
+        const context = ranked
+          .slice(0, 10)
+          .map((hit) => `[SOURCE: ${hit.source}, page ${hit.page}]\n${hit.excerpt}`)
+          .join('\n\n')
+        const prompt = `Use only the context below. If absent, say "Not found in corpus". Cite sources using [SOURCE: filename, page n].\n\nContext:\n${context}\n\nQuestion: ${question}`
+        const run = qvac.completion({
+          modelId: this.llmModelId,
+          stream: false,
+          history: [
+            { role: 'system', content: 'You are a document analyst. Be precise and citation-grounded.' },
+            { role: 'user', content: prompt }
+          ]
+        })
+        const final = await run.final
+        answer = final.contentText?.trim() || answer
+      }
+    } catch {
+      // Fallback answer already prepared above.
+    }
+
     return {
-      answer: buildAnswer(question, ranked),
+      answer,
       citations: ranked,
       confidence
     }

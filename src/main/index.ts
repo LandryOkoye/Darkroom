@@ -55,10 +55,22 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('darkroom:get-state', async () => darkroomService.getState())
+  ipcMain.handle('darkroom:get-model-config', async () => darkroomService.getModelConfig())
+  ipcMain.handle('darkroom:set-model-config', async (_event, config) => darkroomService.setModelConfig(config))
+  ipcMain.handle('darkroom:get-model-status', async () => darkroomService.getModelStatus())
+  ipcMain.handle('darkroom:test-model-load', async () => darkroomService.testModelLoad())
+  ipcMain.handle('darkroom:get-dashboard', async () => darkroomService.getDashboardState())
+  ipcMain.handle('darkroom:pick-model-file', async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: 'Model files', extensions: ['gguf', 'bin'] }]
+    })
+    return result.canceled || result.filePaths.length === 0 ? '' : result.filePaths[0]
+  })
   ipcMain.handle('darkroom:pick-files', async () => {
     const result = await dialog.showOpenDialog({
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Supported', extensions: ['txt', 'md'] }]
+      properties: ['openFile', 'openDirectory', 'multiSelections'],
+      filters: [{ name: 'Supported', extensions: ['txt', 'md', 'pdf', 'docx'] }]
     })
     return result.canceled ? [] : result.filePaths
   })

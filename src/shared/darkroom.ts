@@ -39,3 +39,30 @@ export interface QueryResult {
   citations: QueryCitation[]
   confidence: number
 }
+
+export interface ModelConfig {
+  embeddingModelPath: string
+  llmModelPath: string
+}
+
+export interface ModelStatus {
+  embeddingConfigured: boolean
+  llmConfigured: boolean
+  embeddingLoaded: boolean
+  llmLoaded: boolean
+  usingQvacEmbeddings: boolean
+  usingQvacLlm: boolean
+  lastError: string | null
+}
+
+export interface DashboardState {
+  workspaceName: string
+  documents: number
+  chunks: number
+  readyDocuments: number
+  processingDocuments: number
+  erroredDocuments: number
+  updatedAt: string
+  outboundConnections: number
+  modelStatus: ModelStatus
+}
