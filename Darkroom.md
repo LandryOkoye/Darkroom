@@ -1,8 +1,9 @@
-# Darkroom
+ # Darkroom
 ### Secure Document Intelligence for Journalists, Lawyers, and Whistleblowers
 *Built on QVAC — zero cloud, zero exfiltration, zero broker*
 
 ---
+How about i design it in a way that users get to choose a model during installation and the model path is preloaded for them in the application for offline.
 
 ## The Problem
 
