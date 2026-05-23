@@ -1,14 +1,67 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  DashboardState,
-  ModelConfig,
-  ModelStatus,
-  QueryResult,
-  SourceDocument,
-  WorkspaceState
-} from '../shared/darkroom'
+
+type DocumentStatus = 'ready' | 'processing' | 'error'
+
+interface SourceDocument {
+  id: string
+  path: string
+  name: string
+  hash: string
+  status: DocumentStatus
+  chunks: number
+}
+
+interface Chunk {
+  id: string
+  documentId: string
+  source: string
+  page: number
+  charOffset: number
+  text: string
+  vector: number[]
+}
+
+interface WorkspaceState {
+  name: string
+  documents: SourceDocument[]
+  chunks: Chunk[]
+  updatedAt: string
+}
+
+interface ModelConfig {
+  embeddingModelPath: string
+  llmModelPath: string
+}
+
+interface ModelStatus {
+  embeddingConfigured: boolean
+  llmConfigured: boolean
+  embeddingLoaded: boolean
+  llmLoaded: boolean
+  usingQvacEmbeddings: boolean
+  usingQvacLlm: boolean
+  lastError: string | null
+}
+
+interface DashboardState {
+  workspaceName: string
+  documents: number
+  chunks: number
+  readyDocuments: number
+  processingDocuments: number
+  erroredDocuments: number
+  updatedAt: string
+  outboundConnections: number
+  modelStatus: ModelStatus
+}
+
+interface QueryResult {
+  answer: string
+  citations: Array<{ chunkId: string; source: string; page: number; score: number; excerpt: string }>
+  confidence: number
+}
 
 const VECTOR_SIZE = 256
 const CHUNK_SIZE = 1600
@@ -59,6 +112,21 @@ function buildAnswer(question: string, hits: QueryResult['citations']): string {
     return `- ${hit.source} (p.${hit.page}): ${hit.excerpt}`
   })
   return `Question: ${question}\nMost relevant evidence:\n${lines.join('\n')}`
+}
+
+function isLikelyGreetingOrSmallTalk(input: string): boolean {
+  const normalized = input.trim().toLowerCase()
+  if (!normalized) return false
+  const smallTalk = new Set([
+    'hi',
+    'hello',
+    'hey',
+    'good morning',
+    'good afternoon',
+    'good evening',
+    'how are you'
+  ])
+  return smallTalk.has(normalized)
 }
 
 export class DarkroomService {
@@ -132,7 +200,7 @@ export class DarkroomService {
       if (!this.embeddingModelId || this.loadedEmbeddingPath !== config.embeddingModelPath) {
         this.embeddingModelId = await qvac.loadModel({
           modelSrc: config.embeddingModelPath,
-          modelType: 'embeddings'
+          modelType: 'llamacpp-embedding'
         })
         this.loadedEmbeddingPath = config.embeddingModelPath
       }
@@ -288,6 +356,15 @@ export class DarkroomService {
   }
 
   async query(question: string, topK = 8): Promise<QueryResult> {
+    if (isLikelyGreetingOrSmallTalk(question)) {
+      return {
+        answer:
+          'Hello. I can help analyze your local document corpus. Ask a document-grounded question after ingesting files.',
+        citations: [],
+        confidence: 0
+      }
+    }
+
     const state = await this.readWorkspace()
     const queryVector = await this.embedWithBestAvailable(question)
     const ranked = state.chunks
